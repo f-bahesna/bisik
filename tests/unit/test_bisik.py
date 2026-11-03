@@ -1,6 +1,7 @@
 import runpy
 import subprocess
 import sys
+import time
 from unittest import mock
 
 import numpy as np
@@ -158,7 +159,7 @@ class TestRecorder:
         bisik.RealRecorder().reader.join(2)
         command = process.popen.call_args.args[0]
         assert command[0] == bisik.sys.executable
-        assert command[-1] == "16000"
+        assert command[-2:] == ["16000", str(bisik.STANDBY_SECONDS)]
 
     def test_a_child_that_exits_at_once_reports_why(self, bisik, process):
         process.stdout.read1.side_effect = [b""]
@@ -180,6 +181,17 @@ class TestRecorder:
         finally:
             release.set()
 
+    def test_begin_tells_the_prepared_child_to_open_the_microphone(self, bisik, process):
+        process.stdout.read1.side_effect = [b""]
+        bisik.RealRecorder().begin()
+        process.stdin.write.assert_called_once_with(b"g")
+
+    def test_begin_on_a_dead_child_reports_it(self, bisik, process):
+        process.stdout.read1.side_effect = [b""]
+        process.stdin.write.side_effect = BrokenPipeError
+        with pytest.raises(RuntimeError, match="tidak siap"):
+            bisik.RealRecorder().begin()
+
     def test_stop_asks_the_child_to_exit(self, bisik, process):
         process.stdout.read1.side_effect = [b""]
         recorder = bisik.RealRecorder()
@@ -193,6 +205,97 @@ class TestRecorder:
         recorder = bisik.RealRecorder()
         assert recorder.stop() is True
         process.kill.assert_called_once()
+
+
+class TestPreparedMicrophone:
+    def test_the_first_tap_prepares_a_process_that_the_recording_then_uses(self, bisik):
+        bisik.prepare_microphone()
+        prepared = bisik.standby
+        assert prepared is bisik.Recorder.return_value
+        with mock.patch.object(bisik, "play"):
+            bisik.start_recording()
+        bisik.Recorder.assert_called_once_with()
+        prepared.begin.assert_called_once()
+        assert bisik.standby is None
+        assert bisik.recorder is prepared
+
+    def test_a_second_first_tap_does_not_start_another_process(self, bisik):
+        bisik.prepare_microphone()
+        bisik.prepare_microphone()
+        bisik.Recorder.assert_called_once_with()
+
+    def test_an_expired_standby_process_is_replaced_by_a_fresh_one(self, bisik):
+        expired = mock.MagicMock()
+        expired.alive.return_value = False
+        bisik.standby = expired
+        with mock.patch.object(bisik, "play"):
+            bisik.start_recording()
+        expired.stop.assert_called_once()
+        expired.begin.assert_not_called()
+        bisik.Recorder.assert_called_once_with()
+        bisik.Recorder.return_value.begin.assert_called_once()
+
+    def test_a_recording_without_a_prepared_process_starts_one(self, bisik):
+        with mock.patch.object(bisik, "play"):
+            bisik.start_recording()
+        bisik.Recorder.return_value.begin.assert_called_once()
+
+    def test_an_expired_standby_is_reaped_before_the_next_one_starts(self, bisik):
+        expired = mock.MagicMock()
+        expired.alive.return_value = False
+        bisik.standby = expired
+        bisik.prepare_microphone()
+        expired.stop.assert_called_once()
+        assert bisik.standby is bisik.Recorder.return_value
+
+
+class TestRecorderChild:
+    """Run the real child code with a stand-in sounddevice to check when the microphone opens."""
+
+    @pytest.fixture
+    def child(self, tmp_path, bisik):
+        (tmp_path / "sounddevice.py").write_text(
+            "import sys\n"
+            "class InputStream:\n"
+            "    def __init__(self, **kw): pass\n"
+            "    def start(self): sys.stderr.write('started\\n'); sys.stderr.flush()\n"
+            "    def stop(self): pass\n"
+            "    def close(self): pass\n"
+        )
+
+        def run(standby, send):
+            process = subprocess.Popen(
+                [sys.executable, "-c", bisik.RECORDER_CODE, "16000", str(standby)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env={"PYTHONPATH": str(tmp_path)},
+            )
+            if send:
+                process.stdin.write(send)
+                process.stdin.flush()
+            return process
+
+        return run
+
+    def test_the_microphone_stays_closed_until_told_to_go(self, child):
+        process = child(0.3, b"")
+        _, err = process.communicate(timeout=10)
+        assert process.returncode == 0
+        assert b"started" not in err
+
+    def test_go_opens_the_microphone_and_terminate_closes_it(self, child):
+        process = child(5, b"g")
+        time.sleep(0.8)
+        process.terminate()
+        _, err = process.communicate(timeout=10)
+        assert b"started" in err
+
+    def test_anything_but_go_exits_without_opening_the_microphone(self, child):
+        process = child(5, b"x")
+        _, err = process.communicate(timeout=10)
+        assert process.returncode == 0
+        assert b"started" not in err
 
 
 class TestTranscribeAndPaste:
@@ -538,9 +641,12 @@ class TestFnDetection:
         with mock.patch.object(bisik.time, "monotonic", return_value=at):
             bisik.on_fn_press()
 
-    def test_a_single_tap_only_arms_the_double_tap(self, bisik):
+    def names(self, bisik):
+        return [job.__name__ for job in list(bisik.jobs.queue)]
+
+    def test_a_single_tap_only_arms_the_double_tap_and_prepares_the_microphone(self, bisik):
         self.press(bisik, 100.0)
-        assert bisik.jobs.empty()
+        assert self.names(bisik) == ["prepare_microphone"]
         assert bisik.recording is False
         assert bisik.last_press == 100.0
 
@@ -548,6 +654,7 @@ class TestFnDetection:
         self.press(bisik, 100.0)
         self.press(bisik, 100.3)
         assert bisik.recording is True
+        assert bisik.jobs.get_nowait() is bisik.prepare_microphone
         assert bisik.jobs.get_nowait() is bisik.start_recording
         assert bisik.last_press == 0.0
         assert capsys.readouterr().out.count("fn ditekan") == 2
@@ -561,7 +668,7 @@ class TestFnDetection:
         self.press(bisik, 100.0)
         self.press(bisik, 100.5)
         assert bisik.recording is False
-        assert bisik.jobs.empty()
+        assert self.names(bisik) == ["prepare_microphone", "prepare_microphone"]
         assert bisik.last_press == 100.5
 
     def test_a_tap_while_recording_queues_stop(self, bisik):
@@ -576,7 +683,7 @@ class TestFnDetection:
         self.press(bisik, 200.0)
         self.press(bisik, 200.2)
         assert bisik.recording is False
-        assert [job.__name__ for job in list(bisik.jobs.queue)] == ["stop_recording"]
+        assert self.names(bisik) == ["stop_recording", "prepare_microphone"]
 
     def test_a_double_tap_after_stopping_starts_again(self, bisik):
         bisik.recording = True
@@ -584,7 +691,7 @@ class TestFnDetection:
         self.press(bisik, 201.0)
         self.press(bisik, 201.2)
         assert bisik.recording is True
-        assert [job.__name__ for job in list(bisik.jobs.queue)] == ["stop_recording", "start_recording"]
+        assert self.names(bisik) == ["stop_recording", "prepare_microphone", "start_recording"]
 
 
 class TestWorker:
@@ -772,15 +879,15 @@ class TestEndToEndFlow:
 
         bisik.on_fn_press()
         bisik.on_fn_press()
-        job = bisik.jobs.get_nowait()
+        bisik.jobs.get_nowait()()  # prepare_microphone
         with pytest.raises(OSError):
-            job()
+            bisik.jobs.get_nowait()()
         assert bisik.recording is False
 
         bisik.on_fn_press()
         bisik.on_fn_press()
         assert bisik.recording is True
-        assert bisik.jobs.get_nowait() is bisik.start_recording
+        assert [job.__name__ for job in list(bisik.jobs.queue)] == ["prepare_microphone", "start_recording"]
 
 
 class TestRecordingDoesNotWaitForTheModel:

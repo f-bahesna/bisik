@@ -24,6 +24,7 @@ FN_MASK = Quartz.kCGEventFlagMaskSecondaryFn
 KEYCODE_V = 9
 START_TIMEOUT = 3.0  # CoreAudio can deadlock while opening or closing a stream, so never wait longer than this
 STOP_TIMEOUT = 2.0
+STANDBY_SECONDS = 2.0  # a microphone process prepared by the first tap exits by itself when no second tap follows
 SILENCE_PEAK = 0.002  # a quieter signal means the microphone delivered nothing at all
 QUIET_RMS = 0.01  # below this level Whisper tends to invent a stock phrase
 # Phrases Whisper writes for silence or room noise, compared after lowercasing and removing punctuation.
@@ -54,6 +55,7 @@ TRAILING_QUIET_RATIO = 0.5  # a closing phrase this much quieter than the speech
 
 chunks = []
 recorder = None
+standby = None  # microphone process prepared by the first tap, touched only by the jobs thread
 recording = False
 fn_down = False
 last_press = 0.0
@@ -87,8 +89,10 @@ def on_audio(samples):
 
 # The microphone is read by a child process because CoreAudio sometimes deadlocks inside open or close.
 # A thread stuck there can never be stopped and takes every later recording with it, a child can simply be killed.
+# The child imports sounddevice and creates the stream while it waits for "g" on stdin, so that the second tap
+# only has to start the stream. The microphone itself stays closed until then.
 RECORDER_CODE = """
-import os, signal, sys, time
+import os, select, signal, sys, time
 import sounddevice as sd
 
 done = False
@@ -109,10 +113,18 @@ def write(indata, frames, time_info, status):
 
 
 stream = sd.InputStream(samplerate=int(sys.argv[1]), channels=1, dtype="float32", callback=write)
-stream.start()
-while not done and os.getppid() != 1:
-    time.sleep(0.05)
-stream.stop()
+deadline = time.monotonic() + float(sys.argv[2])
+go = False
+while not done and not go and time.monotonic() < deadline and os.getppid() != 1:
+    if select.select([0], [], [], 0.05)[0]:
+        if os.read(0, 1) != b"g":
+            break
+        go = True
+if go and not done:
+    stream.start()
+    while not done and os.getppid() != 1:
+        time.sleep(0.05)
+    stream.stop()
 stream.close()
 """
 
@@ -122,7 +134,8 @@ class Recorder:
 
     def __init__(self):
         self.process = subprocess.Popen(
-            [sys.executable, "-c", RECORDER_CODE, str(SAMPLE_RATE)],
+            [sys.executable, "-c", RECORDER_CODE, str(SAMPLE_RATE), str(STANDBY_SECONDS)],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -147,6 +160,17 @@ class Recorder:
             leftover = data[usable:]
             on_audio(np.frombuffer(data[:usable], dtype="float32"))
 
+    def begin(self):
+        """Tell the prepared child to open the microphone."""
+        try:
+            self.process.stdin.write(b"g")
+            self.process.stdin.flush()
+        except OSError:
+            raise RuntimeError("Mikrofon tidak siap, coba lagi.") from None
+
+    def alive(self):
+        return self.process.poll() is None
+
     def wait_until_recording(self):
         """Raise when the microphone could not be opened, e.g. permission denied or CoreAudio stuck."""
         if not self.receiving.wait(START_TIMEOUT):
@@ -164,6 +188,10 @@ class Recorder:
         """Stop recording and return True when the child had to be killed because it did not exit."""
         self.stopping = True
         self.process.terminate()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
         hung = False
         try:
             self.process.wait(STOP_TIMEOUT)
@@ -185,6 +213,25 @@ def on_recorder_lost(lost):
     hud("idle")
 
 
+def prepare_microphone():
+    """Start the microphone process on the first tap so the second tap does not wait for it to load."""
+    global standby
+    if standby is not None and standby.alive():
+        return
+    if standby is not None:
+        standby.stop()  # reap a process whose standby time ran out
+    standby = Recorder()
+
+
+def take_standby():
+    global standby
+    ready, standby = standby, None
+    if ready is not None and not ready.alive():
+        ready.stop()
+        return None
+    return ready
+
+
 def start_recording():
     global recorder, recording, ignore_audio_until
     if recorder is not None:
@@ -192,7 +239,8 @@ def start_recording():
         recorder = None
     chunks.clear()
     try:
-        recorder = Recorder()
+        recorder = take_standby() or Recorder()
+        recorder.begin()
         recorder.wait_until_recording()
     except Exception:
         recorder = None
@@ -343,6 +391,7 @@ def on_fn_press():
             last_press = 0.0
             return
         last_press = now
+        jobs.put(prepare_microphone)
 
 
 def worker(job_queue):
