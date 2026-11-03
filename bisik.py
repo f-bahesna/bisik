@@ -10,6 +10,7 @@ import time
 import traceback
 from functools import partial
 
+import mlx.core as mx
 import mlx_whisper
 import numpy as np
 import Quartz
@@ -210,13 +211,14 @@ def stop_recording():
     if recorder is None:
         return  # start_recording failed, so there is nothing to stop
     finished, recorder = recorder, None
-    if finished.stop():
-        log("Menutup mikrofon macet, rekaman dihentikan paksa dan audio yang sudah terekam diproses.")
+    # Hand the audio to the model before closing the microphone, which can take about a second.
+    audio = np.concatenate(chunks).flatten() if chunks else np.zeros(0, dtype="float32")
+    model_jobs.put(partial(transcribe_and_paste, audio))
     play("Pop")
     hud("transcribing")
     log("Berhenti merekam, memproses...")
-    audio = np.concatenate(chunks).flatten() if chunks else np.zeros(0, dtype="float32")
-    model_jobs.put(partial(transcribe_and_paste, audio))
+    if finished.stop():
+        log("Menutup mikrofon macet, rekaman dihentikan paksa.")
 
 
 def normalize(text):
@@ -296,6 +298,7 @@ def transcribe_and_paste(audio):
             return
         started = time.monotonic()
         result = mlx_whisper.transcribe(audio, path_or_hf_repo=MODEL, language=LANGUAGE)
+        mx.clear_cache()  # MLX keeps its scratch buffers around, which only adds memory pressure on an 8 GB Mac
         log(f"Transkripsi {time.monotonic() - started:.1f} detik untuk audio {len(audio) / SAMPLE_RATE:.1f} detik.")
         text, dropped = confident_text(result)
         for segment in dropped:
