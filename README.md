@@ -179,6 +179,7 @@ Pasang dependensi pengembangan sekali.
 
 ```
 python3.12 -m venv .venv
+.venv/bin/pip install --no-deps -r requirements.txt
 .venv/bin/pip install -r requirements-dev.txt
 ```
 
@@ -216,7 +217,7 @@ Bagian itu baru diperiksa lewat kompilasi tanpa peringatan dan pengujian manual.
 
 ```
 python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install --no-deps -r requirements.txt
 .venv/bin/python bisik.py
 ```
 

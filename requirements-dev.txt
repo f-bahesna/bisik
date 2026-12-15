@@ -1,4 +1,4 @@
--r requirements.txt
+# Install requirements.txt first, with --no-deps (see README).
 pytest
 pytest-cov
 ruff

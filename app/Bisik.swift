@@ -277,7 +277,7 @@ final class BisikApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let steps: [[String]] = [
             [base, "-m", "venv", venv.path],
             [python.path, "-m", "pip", "install", "--quiet", "--upgrade", "pip"],
-            [python.path, "-m", "pip", "install", "--progress-bar", "off", "-r", requirements.path],
+            [python.path, "-m", "pip", "install", "--progress-bar", "off", "--no-deps", "-r", requirements.path],
         ]
         DispatchQueue.global().async { [weak self] in
             guard let self else { return }

@@ -39,7 +39,7 @@ echo "Creating virtual environment with $PYTHON ..."
 mkdir -p "$SUPPORT"
 "$PYTHON" -m venv "$SUPPORT/venv"
 "$SUPPORT/venv/bin/pip" install -q --upgrade pip
-"$SUPPORT/venv/bin/pip" install -q -r "$DIR/requirements.txt"
+"$SUPPORT/venv/bin/pip" install -q --no-deps -r "$DIR/requirements.txt"
 
 echo "Building Bisik.app ..."
 "$DIR/build_app.sh"
